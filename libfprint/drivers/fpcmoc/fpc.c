@@ -1059,6 +1059,8 @@ fpc_enroll_check_duplicate_cb (FpiDeviceFpcMoc *self,
               self->chip_subfactor = subfactor;
               self->identity_type = identity_type;
               self->have_chip_identity = TRUE;
+              fp_dbg ("%s: sensor template id, type=0x%x size=%u",
+                      G_STRFUNC, identity_type, identity_size);
             }
 
           if (identity_type == FPC_IDENTITY_TYPE_RESERVED)
@@ -1472,11 +1474,16 @@ fpc_identify_cb (FpiDeviceFpcMoc *self,
           return;
         }
 
+      fp_dbg ("IDENTIFY: identity_type=0x%x identity_size=%u", identity_type, identity_size);
+
       while (fid_data.identity_size > 0 &&
              fid_data.identity[fid_data.identity_size - 1] == '\0')
         fid_data.identity_size--;
 
       match = fpc_print_from_data (self, &fid_data);
+
+      fp_dbg ("IDENTIFY: identity '%s' (%u bytes)",
+              (const gchar *) fid_data.identity, fid_data.identity_size);
 
       fpi_device_get_identify_data (device, &templates);
       g_ptr_array_ref (templates);
@@ -1488,11 +1495,24 @@ fpc_identify_cb (FpiDeviceFpcMoc *self,
         {
           FpPrint *print = g_ptr_array_index (templates, matching_index);
 
+          fp_dbg ("IDENTIFY: matched stored print #%u", matching_index);
           fpi_device_identify_report (device, print, match, error);
 
           fpi_ssm_mark_completed (self->task_ssm);
           return;
         }
+    }
+
+  /* Nothing matched: log what the sensor said and what we have on record,
+   * a mismatch here is otherwise impossible to debug. */
+  fp_dbg ("IDENTIFY: no match, %u stored template(s)",
+          templates ? templates->len : 0);
+  for (guint i = 0; templates && i < templates->len; i++)
+    {
+      g_autofree gchar *desc = NULL;
+
+      g_object_get (g_ptr_array_index (templates, i), "description", &desc, NULL);
+      fp_dbg ("  stored[%u]: %s", i, desc ? desc : "(null)");
     }
 
   fpi_device_identify_report (device, NULL, NULL, error);
