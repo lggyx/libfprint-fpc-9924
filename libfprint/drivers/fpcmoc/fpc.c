@@ -44,6 +44,16 @@ struct _FpiDeviceFpcMoc
   guint8       *dbid;
   gboolean      do_cleanup;
   GCancellable *interrupt_cancellable;
+  /* Some sensors (e.g. FPC L:2407 with FW 33.34.1.51) answer FPC_CMD_IDENTIFY
+   * with identity_type 0x4 and a sensor-generated template id instead of the
+   * SID bound via FPC_CMD_BIND_IDENTITY.  Store that id as the local print
+   * data, so that later verifications -- which return the very same id -- can
+   * be matched against it. */
+  guint8        chip_identity[SECURITY_MAX_SID_SIZE];
+  guint32       chip_identity_size;
+  guint32       chip_subfactor;
+  guint32       identity_type;
+  gboolean      have_chip_identity;
 };
 
 G_DEFINE_TYPE (FpiDeviceFpcMoc, fpi_device_fpcmoc, FP_TYPE_DEVICE);
@@ -75,6 +85,7 @@ static const FpIdEntry id_table[] = {
   { .vid = 0x10A5,  .pid = 0x9544,  },
   { .vid = 0x10A5,  .pid = 0xC844,  },
   { .vid = 0x10A5,  .pid = 0x9B24,  },
+  { .vid = 0x10A5,  .pid = 0x9924,  },
   /* terminating entry */
   { .vid = 0,  .pid = 0,  .driver_data = 0 },
 };
@@ -1037,11 +1048,24 @@ fpc_enroll_check_duplicate_cb (FpiDeviceFpcMoc *self,
         }
 
       if ((status == 0) && (subfactor == FPC_SUBTYPE_RESERVED) &&
-          (identity_type == FPC_IDENTITY_TYPE_RESERVED) &&
           (identity_size <= SECURITY_MAX_SID_SIZE))
         {
-          fp_info ("%s Got a duplicated template", G_STRFUNC);
-          error = fpi_device_error_new (FP_DEVICE_ERROR_DATA_DUPLICATE);
+          /* Remember the template id the sensor assigned to this enrollment.
+           * BINDID stores it as the print data. */
+          if ((fpi_byte_reader_get_data_static) (&reader, identity_size,
+                                                 self->chip_identity))
+            {
+              self->chip_identity_size = identity_size;
+              self->chip_subfactor = subfactor;
+              self->identity_type = identity_type;
+              self->have_chip_identity = TRUE;
+            }
+
+          if (identity_type == FPC_IDENTITY_TYPE_RESERVED)
+            {
+              fp_info ("%s Got a duplicated template", G_STRFUNC);
+              error = fpi_device_error_new (FP_DEVICE_ERROR_DATA_DUPLICATE);
+            }
         }
     }
 
@@ -1265,12 +1289,29 @@ fpc_enroll_sm_run_state (FpiSsm *ssm, FpDevice *device)
                                          user_id,
                                          user_id_len,
                                          1);
-        fpi_data = g_variant_new ("(y@ay)",
-                                  finger,
-                                  uid);
 
         fpi_print_set_type (print, FPI_PRINT_RAW);
         fpi_print_set_device_stored (print, TRUE);
+        if (self->have_chip_identity)
+          {
+            /* Prefer the sensor-side template id: that is what IDENTIFY
+             * returns when the finger is verified later. */
+            GVariant *blob;
+
+            blob = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                              self->chip_identity,
+                                              self->chip_identity_size, 1);
+            fpi_data = g_variant_new ("(y@ay)",
+                                      (guint8) self->chip_subfactor, blob);
+          }
+        else
+          {
+            uid = g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
+                                             user_id,
+                                             user_id_len,
+                                             1);
+            fpi_data = g_variant_new ("(y@ay)", finger, uid);
+          }
         g_object_set (print, "fpi-data", fpi_data, NULL);
         g_object_set (print, "description", user_id, NULL);
 
@@ -1405,8 +1446,12 @@ fpc_identify_cb (FpiDeviceFpcMoc *self,
       return;
     }
 
+  /* Some sensors report a successful match with identity_type 0x4 instead of
+   * FPC_IDENTITY_TYPE_RESERVED and pad the identity to a fixed length with NUL
+   * bytes.  Dropping such a result turns a match into a mismatch, so accept
+   * both identity types and strip the padding. */
   if ((status == 0) && (subfactor == FPC_SUBTYPE_RESERVED) &&
-      (identity_type == FPC_IDENTITY_TYPE_RESERVED) &&
+      ((identity_type == FPC_IDENTITY_TYPE_RESERVED) || (identity_type == 0x4)) &&
       (identity_size <= SECURITY_MAX_SID_SIZE))
     {
       FpPrint *match = NULL;
@@ -1416,12 +1461,20 @@ fpc_identify_cb (FpiDeviceFpcMoc *self,
       fid_data.identity_type = identity_type;
       fid_data.identity_size = identity_size;
 
+      /* Remember which identity type this sensor uses; deleting a template
+       * has to send the same one back. */
+      self->identity_type = identity_type;
+
       if (!(fpi_byte_reader_get_data_static) (&reader, identity_size, fid_data.identity))
         {
           fpi_ssm_mark_failed (self->task_ssm,
                                fpi_device_error_new (FP_DEVICE_ERROR_DATA_INVALID));
           return;
         }
+
+      while (fid_data.identity_size > 0 &&
+             fid_data.identity[fid_data.identity_size - 1] == '\0')
+        fid_data.identity_size--;
 
       match = fpc_print_from_data (self, &fid_data);
 
@@ -2030,7 +2083,9 @@ fpc_dev_template_delete (FpDevice *device)
     }
 
   fpi_byte_writer_init_with_data (&writer, buf, sizeof (buf), FALSE);
-  fpi_byte_writer_put_uint32_le (&writer, FPC_IDENTITY_TYPE_RESERVED);
+  /* Send back the identity type the sensor reported; some firmwares only
+   * accept 0x4 here. */
+  fpi_byte_writer_put_uint32_le (&writer, self->identity_type);
   fpi_byte_writer_put_uint32_le (&writer, 16);
   fpi_byte_writer_put_uint32_le (&writer, user_id_len);
   fpi_byte_writer_put_uint32_le (&writer, (guint32) finger);
@@ -2066,6 +2121,9 @@ static void
 fpi_device_fpcmoc_init (FpiDeviceFpcMoc *self)
 {
   fp_dbg ("%s enter -->", G_STRFUNC);
+  /* Defaults to RESERVED, gets overwritten with whatever the sensor
+   * reports during probe/identify. */
+  self->identity_type = FPC_IDENTITY_TYPE_RESERVED;
   G_DEBUG_HERE ();
 }
 
